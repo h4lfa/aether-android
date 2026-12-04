@@ -1,0 +1,22 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+
+# Signing secrets & keystores (never commit)
+*.jks
+*.keystore
+keystore.properties
+key.properties
+
+# Native prebuilt binaries downloaded/compiled during CI
+src-tauri/gen/android/app/src/main/jniLibs/**/*.so
+src-tauri/gen/android/app/src/main/assets/tauri.conf.json
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

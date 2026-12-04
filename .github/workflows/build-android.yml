@@ -1,0 +1,295 @@
+name: Build Aether Android APK (arm64-v8a)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_SDK_VERSION: "36"
+  ANDROID_TARGET_SDK_VERSION: "35"
+  ANDROID_BUILD_TOOLS_VERSION: "35.0.0"
+  ANDROID_NDK_VERSION: "27.2.12479018"
+
+jobs:
+  build-android:
+    name: Build Signed APK (arm64-v8a)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platforms, build-tools & NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${ANDROID_SDK_VERSION}" \
+            "platforms;android-${ANDROID_TARGET_SDK_VERSION}" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          NDK_PATH="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          if [ ! -d "$NDK_PATH" ]; then
+            echo "NDK not found at $NDK_PATH"
+            exit 1
+          fi
+          echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "NDK_HOME resolved to: $NDK_PATH"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install npm dependencies & prepare Gradle wrapper
+        run: |
+          npm ci
+          chmod +x src-tauri/gen/android/gradlew
+
+      - name: Download mihomo-android-arm64-v8 (v1.19.x)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          JNI_DIR="$GITHUB_WORKSPACE/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI_DIR"
+
+          ASSET_INFO=$(python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "aether-android-ci",
+          }
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          releases = fetch_json("https://api.github.com/repos/MetaCubeX/mihomo/releases?per_page=30")
+          chosen = None
+
+          # 1. Prefer newest stable v1.19.x matching generic mihomo-android-arm64-v8-v1.19.x.gz
+          for rel in releases:
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              tag = rel.get("tag_name", "")
+              if not re.match(r"^v1\.19\.\d+$", tag):
+                  continue
+              for asset in rel.get("assets", []):
+                  name = asset.get("name", "")
+                  if re.match(r"^mihomo-android-arm64-v8-v1\.19\.\d+\.gz$", name):
+                      chosen = (tag, name, asset["browser_download_url"])
+                      break
+              if chosen:
+                  break
+
+          # 2. Fallback: explicit v1.19.34 tag or latest release matching mihomo-android-arm64-v8-v*.gz
+          if not chosen:
+              for url in (
+                  "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.34",
+                  "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest",
+              ):
+                  try:
+                      rel = fetch_json(url)
+                  except Exception:
+                      continue
+                  for asset in rel.get("assets", []):
+                      name = asset.get("name", "")
+                      if re.match(r"^mihomo-android-arm64-v8-v[\d.]+\.gz$", name):
+                          chosen = (rel.get("tag_name", ""), name, asset["browser_download_url"])
+                          break
+                  if chosen:
+                      break
+
+          if not chosen:
+              raise SystemExit("Could not locate any mihomo-android-arm64-v8 release asset")
+
+          print(f"{chosen[0]}|{chosen[1]}|{chosen[2]}")
+          PY
+          )
+
+          MIHOMO_TAG="${ASSET_INFO%%|*}"
+          REST="${ASSET_INFO#*|}"
+          MIHOMO_FILE="${REST%%|*}"
+          MIHOMO_URL="${REST#*|}"
+
+          echo "Downloading MetaCubeX/mihomo ${MIHOMO_TAG} (${MIHOMO_FILE})..."
+          curl -fSL --retry 3 --retry-delay 3 "$MIHOMO_URL" -o "$RUNNER_TEMP/${MIHOMO_FILE}"
+          gzip -t "$RUNNER_TEMP/${MIHOMO_FILE}"
+          gzip -dc "$RUNNER_TEMP/${MIHOMO_FILE}" > "$JNI_DIR/libmihomo.so"
+          chmod 755 "$JNI_DIR/libmihomo.so"
+          [ -s "$JNI_DIR/libmihomo.so" ]
+          file "$JNI_DIR/libmihomo.so"
+
+      - name: Build libhev-socks5-tunnel.so & libtproxy_jni.so (arm64-v8a)
+        run: |
+          set -euo pipefail
+          JNI_DIR="$GITHUB_WORKSPACE/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
+          LLVM_NM="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          mkdir -p "$JNI_DIR"
+
+          HEV_WORK="$RUNNER_TEMP/hev-build"
+          rm -rf "$HEV_WORK"
+          mkdir -p "$HEV_WORK"
+          git clone --recursive --depth 1 --shallow-submodules \
+            https://github.com/heiher/hev-socks5-tunnel.git "$HEV_WORK/jni"
+
+          "$NDK_HOME/ndk-build" -j"$(nproc)" \
+            NDK_PROJECT_PATH="$HEV_WORK" \
+            APP_BUILD_SCRIPT="$HEV_WORK/jni/Android.mk" \
+            APP_ABI=arm64-v8a \
+            APP_PLATFORM=android-26 \
+            "APP_LDFLAGS=-Wl,-z,max-page-size=16384"
+
+          HEV_SO="$HEV_WORK/libs/arm64-v8a/libhev-socks5-tunnel.so"
+          if [ ! -s "$HEV_SO" ]; then
+            echo "Missing compiled libhev-socks5-tunnel.so at $HEV_SO"
+            exit 1
+          fi
+          cp -f "$HEV_SO" "$JNI_DIR/libhev-socks5-tunnel.so"
+
+          echo "Verifying exported symbols in libhev-socks5-tunnel.so:"
+          "$LLVM_NM" -D "$JNI_DIR/libhev-socks5-tunnel.so" | grep -E "hev_socks5_tunnel_(main_from_file|quit)"
+
+          TPROXY_WORK="$RUNNER_TEMP/tproxy-jni-build"
+          rm -rf "$TPROXY_WORK"
+          mkdir -p "$TPROXY_WORK"
+          "$NDK_HOME/ndk-build" -j"$(nproc)" \
+            NDK_PROJECT_PATH="$TPROXY_WORK" \
+            APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/android-jni/Android.mk" \
+            NDK_APPLICATION_MK="$GITHUB_WORKSPACE/android-jni/Application.mk" \
+            HEV_LIB_DIR="$JNI_DIR"
+
+          TPROXY_SO="$TPROXY_WORK/libs/arm64-v8a/libtproxy_jni.so"
+          if [ ! -s "$TPROXY_SO" ]; then
+            echo "Missing compiled libtproxy_jni.so at $TPROXY_SO"
+            exit 1
+          fi
+          cp -f "$TPROXY_SO" "$JNI_DIR/libtproxy_jni.so"
+
+          echo "Verifying exported JNI symbols in libtproxy_jni.so:"
+          "$LLVM_NM" -D "$JNI_DIR/libtproxy_jni.so" | grep "Java_app_aether_android_TProxyService_TProxy"
+
+          ls -lh "$JNI_DIR"
+
+      - name: Configure Android APK signing keystore
+        env:
+          SECRET_KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_PATH="$RUNNER_TEMP/aether-release.jks"
+          PROPS_PATH="$GITHUB_WORKSPACE/src-tauri/gen/android/keystore.properties"
+
+          if [ -n "$SECRET_KS_B64" ] && [ -n "$SECRET_KS_PASS" ] && [ -n "$SECRET_KEY_ALIAS" ]; then
+            echo "Using repository release signing keystore from secrets"
+            printf '%s' "$SECRET_KS_B64" | base64 -d > "$KS_PATH"
+            STORE_PASS="$SECRET_KS_PASS"
+            KEY_ALIAS="$SECRET_KEY_ALIAS"
+            KEY_PASS="${SECRET_KEY_PASS:-$SECRET_KS_PASS}"
+          else
+            echo "Generating release signing keystore for CI artifact"
+            STORE_PASS="aether-ci-release-2026"
+            KEY_PASS="$STORE_PASS"
+            KEY_ALIAS="aether"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Aether Android, O=h4lfa, C=RU"
+          fi
+
+          cat > "$PROPS_PATH" <<EOF
+          storeFile=$KS_PATH
+          storePassword=$STORE_PASS
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASS
+          EOF
+
+      - name: Build Rust & Tauri Android Release APK (arm64-v8a)
+        run: |
+          set -euo pipefail
+          # Build dist/ first so tauri_build/generate_context! succeeds during android-studio-script,
+          # then pre-populate tauri.settings.gradle & tauri.build.gradle.kts before Gradle configures.
+          npm run build
+          npx tauri android android-studio-script --release --target aarch64
+          npx tauri android build --apk --split-per-abi --target aarch64 --ignore-version-mismatches --ci
+
+      - name: Verify APK native libs, signature & package Aether-Android-arm64.apk
+        run: |
+          set -euo pipefail
+          APK_DIR="$GITHUB_WORKSPACE/src-tauri/gen/android/app/build/outputs/apk"
+          echo "Discovered APK outputs:"
+          find "$APK_DIR" -type f -name "*.apk" -print
+
+          RELEASE_APK=$(find "$APK_DIR" -type f -name "*release*.apk" ! -name "*unsigned*" | head -n 1 || true)
+          if [ -z "$RELEASE_APK" ]; then
+            echo "No signed release APK found under $APK_DIR"
+            exit 1
+          fi
+
+          echo "Inspecting packaged .so libraries inside $RELEASE_APK:"
+          unzip -l "$RELEASE_APK" | grep "lib/arm64-v8a/"
+          for so in libmihomo.so libhev-socks5-tunnel.so libtproxy_jni.so libaether_android_lib.so; do
+            if ! unzip -l "$RELEASE_APK" | grep -q "lib/arm64-v8a/${so}"; then
+              echo "ERROR: Missing lib/arm64-v8a/${so} in APK!"
+              exit 1
+            fi
+          done
+
+          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS_VERSION}/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK"
+
+          mkdir -p "$RUNNER_TEMP/artifact"
+          cp -f "$RELEASE_APK" "$RUNNER_TEMP/artifact/Aether-Android-arm64.apk"
+          ls -lh "$RUNNER_TEMP/artifact/Aether-Android-arm64.apk"
+
+      - name: Upload Aether-Android-arm64.apk artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Aether-Android-arm64
+          path: ${{ runner.temp }}/artifact/Aether-Android-arm64.apk
+          if-no-files-found: error
